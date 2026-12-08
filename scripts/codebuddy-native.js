@@ -100,65 +100,130 @@ function findAuthService(send) {
   });
 }
 
-// The public upsert drops metadata and cannot restore tombstones. Execute the
-// shared SQL diff through the owning main service, with a revision check, its
-// write queue, encrypted-client-independent storage and official notifications.
-// This also keeps pending sessions and v2 subscribers in sync (no DB file edits).
+// CodeBuddy 1.122 起会话存储重构：内存 _sessions Map 与旧 ItemTable 键值对被移除，
+// 改为 catalog(SQLite conversations 表) + revision 冲突控制。读写改走 catalog.db。
+// 列名与字段名的对应关系对齐官方 LC 映射：cwd 存在 workspace 列、官方时间戳为
+// last_message_at（面板视图把它当 updated_at/last_activity_at 用），其余按通用
+// snake_case <-> camelCase 互转。
+// 以下 columnToField/fieldToColumn/nativeRow 逻辑与上方注释一致；注意这两个入口
+// 函数会被整体序列化到 CodeBuddy 主进程执行，所有依赖必须内联在函数体内。
+async function nativeSessionItems() {
+  if (typeof this.catalog !== 'function') throw new Error('会话存储尚未就绪');
+  const columnToField = column => column === 'id' ? null
+    : column === 'workspace' ? 'cwd'
+    : column === 'last_message_at' ? 'updatedAt'
+    : column.replace(/_([a-z0-9])/g, (_, c) => c.toUpperCase());
+  const catalog = await this.catalog();
+  const rows = await catalog.db.all('SELECT * FROM conversations');
+  return rows.map(row => {
+    const value = {conversationId:String(row.id)};
+    for (const [column, cell] of Object.entries(row)) {
+      const field = columnToField(column);
+      if (!field || cell == null) continue;
+      value[field] = cell;
+    }
+    return {key:'session:' + String(row.id), value:JSON.stringify(value)};
+  });
+}
 async function writeNativeSessions(changes) {
   return this.enqueueV2Write(async () => {
-    if (!this._db || !(this._sessions instanceof Map)) throw new Error('会话存储尚未就绪');
-    const updates = new Map();
+    if (typeof this.catalog !== 'function') throw new Error('会话存储尚未就绪');
+    const columnToField = column => column === 'id' ? null
+      : column === 'workspace' ? 'cwd'
+      : column === 'last_message_at' ? 'updatedAt'
+      : column.replace(/_([a-z0-9])/g, (_, c) => c.toUpperCase());
+    const fieldToColumn = key => key === 'cwd' ? 'workspace'
+      : key === 'updatedAt' ? 'last_message_at'
+      : key.replace(/[A-Z]/g, c => '_' + c.toLowerCase());
+    const nativeRow = row => {
+      const value = {conversationId:String(row.id)};
+      for (const [column, cell] of Object.entries(row)) {
+        const field = columnToField(column);
+        if (!field || cell == null) continue;
+        value[field] = cell;
+      }
+      return value;
+    };
+    const catalog = await this.catalog();
+    const proto = Object.getPrototypeOf(catalog);
+    const columns = (await catalog.db.all('PRAGMA table_info(conversations)')).map(c=>c.name);
+    const columnSet = new Set(columns);
     for (const change of changes) {
-      const current = this._sessions.get(change.id);
-      if (current && ['Working','Planning'].includes(current.status)) throw new Error('会话正在运行，请完成后重试');
-      if (JSON.stringify(current || null) !== JSON.stringify(change.before || null)) throw new Error('会话已变化，请刷新后重试');
-      const value = change.after ? {...current, ...change.after} : {...current, deletedAt:Date.now(), updatedAt:Date.now()};
-      if (change.after && change.after.deletedAt == null) delete value.deletedAt;
-      value.conversationId = change.id;
-      if (typeof this.nextV2Revision === 'function') value.revision = this.nextV2Revision();
-      updates.set('session:' + change.id, JSON.stringify(value));
-    }
-    await this._db.updateItems({insert:updates});
-    for (const change of changes) {
-      const value = JSON.parse(updates.get('session:' + change.id));
-      this._sessions.set(change.id,value);
-      this._newSessions.delete(change.id);
+      const found = await catalog.db.all('SELECT * FROM conversations WHERE id = ?', [change.id]);
+      const current = found[0];
+      if (!current) throw new Error('会话已变化，请刷新后重试');
+      const mapped = nativeRow(current);
+      if (['Working','Planning'].includes(mapped.status)) throw new Error('会话正在运行，请完成后重试');
+      if (JSON.stringify(mapped) !== JSON.stringify(change.before || null)) throw new Error('会话已变化，请刷新后重试');
+      // 官方公共 upsert 不保 tombstone、且不支持跨账号转移归属，因此执行受控
+      // SQL diff：仅更新面板涉及的列 + revision/updated_by，随后用官方广播同步 UI。
+      const updates = new Map();
+      if (change.after) {
+        for (const [camel, cell] of Object.entries(change.after)) {
+          if (camel === 'conversationId') continue;
+          const column = fieldToColumn(camel);
+          if (!columnSet.has(column)) continue;
+          updates.set(column, cell == null ? null : cell);
+        }
+      } else {
+        if (columnSet.has('deleted_at')) updates.set('deleted_at', Date.now());
+      }
+      let revision;
+      if (!updates.size) continue;
+      await catalog.db.transaction(async tx => {
+        revision = typeof proto.nextRevision === 'function' ? await proto.nextRevision(tx) : Date.now();
+        const assignments = [...updates.keys()].map(column => column + ' = ?');
+        assignments.push('revision = ?', 'updated_by = ?');
+        const params = [...updates.values(), revision, 'codedaddy', change.id];
+        await tx.run('UPDATE conversations SET ' + assignments.join(', ') + ' WHERE id = ?', params);
+      });
       // Persisted data is authoritative. A closed window must not make callers
       // roll back files after the metadata transaction has already committed.
-      try { if (typeof this.broadcastV2 === 'function') this.broadcastV2(value.deletedAt == null ? 'upsert' : 'delete', value, 'codedaddy', value.revision); } catch (_) {}
-      try { this.notifyAgentManager(value.deletedAt == null ? 'upsert' : 'delete', value.deletedAt == null ? value : {conversationId:change.id}); } catch (_) {}
+      const ownerUserId = updates.has('user_id') ? updates.get('user_id') : current.user_id;
+      try {
+        const snapshot = await catalog.getSnapshot(String(ownerUserId), undefined, true);
+        const fresh = snapshot.sessions.find(s => s.conversationId === String(change.id));
+        if (fresh) {
+          const deleted = fresh.deletedAt != null;
+          if (typeof this.broadcastV2 === 'function') this.broadcastV2(deleted ? 'delete' : 'upsert', fresh, 'codedaddy', fresh.revision ?? revision);
+        }
+      } catch (_) {}
     }
     return {changed:changes.length};
   });
 }
 
 async function findSessionService(send, onPause) {
-  const handler=await send('Runtime.evaluate',{expression:"process.getBuiltinModule('module').createRequire(process.execPath)('electron').ipcMain._invokeHandlers.get('codebuddy:getSession')"});
-  if(handler.result?.type !== 'function') throw new Error('未找到会话服务入口');
-  const props=await send('Runtime.getProperties',{objectId:handler.result.objectId,ownProperties:true});
+  // 1.122 起 codebuddy:getSession 入口被移除，真实会话服务以绑定方法 this 的形式
+  // 存在于 codebuddy:sessionBus:v2:* 安全包装器的内层回调中（不在任何闭包变量里）。
+  // 用合法假事件（codebuddy: 前缀 + 无 senderFrame）触发该回调，短暂暂停抓取 this。
+  const root=await send('Runtime.evaluate',{expression:"process.getBuiltinModule('module').createRequire(process.execPath)('electron').ipcMain._invokeHandlers.get('codebuddy:sessionBus:v2:list')"});
+  if(root.result?.type !== 'function') throw new Error('未找到会话服务入口');
+  const props=await send('Runtime.getProperties',{objectId:root.result.objectId,ownProperties:true});
   const scopes=props.internalProperties?.find(p=>p.name==='[[Scopes]]');
   if(!scopes?.value?.objectId) throw new Error('会话服务入口不兼容');
   const list=await send('Runtime.getProperties',{objectId:scopes.value.objectId,ownProperties:true});
   let callback;
   for(const scope of list.result.filter(p=>/Closure/.test(p.value?.description || ''))) {
     const members=await send('Runtime.getProperties',{objectId:scope.value.objectId,ownProperties:true});
-    if(members.result.length > 8) continue;
-    const functions=members.result.filter(p=>p.value?.type==='function');
-    if(functions.length===1) {callback=functions[0].value.objectId;break;}
+    for(const member of members.result.filter(p=>p.value?.type==='function' && p.value.objectId)) {
+      const source=await send('Runtime.callFunctionOn',{objectId:member.value.objectId,functionDeclaration:'function(){return String(this);}',returnByValue:true});
+      const text=String(source.result?.value || '');
+      if(text.includes('_resolveTrustedOrigin') && text.includes('resolveSubscriptionScope')) {callback=member.value.objectId;break;}
+    }
+    if(callback) break;
   }
   if(!callback) throw new Error('会话服务回调不兼容');
-  // V8 omits lexical `this` from arrow-function scopes. Briefly stop only our
-  // harmless getSession call to retain that receiver, then resume immediately.
-  // Never pause arbitrary application code, scan the heap or patch a prototype.
   let breakpoint, timer;
   await send('Debugger.enable');
   try {
     breakpoint=await send('Debugger.setBreakpointOnFunctionCall',{objectId:callback});
     const paused=new Promise((resolve,reject)=>{
       onPause(event=>{if(event.hitBreakpoints?.includes(breakpoint.breakpointId))resolve(event);});
-      timer=setTimeout(()=>{send('Debugger.resume').catch(()=>{});reject(new Error('会话服务发现超时'));},1000);
+      timer=setTimeout(()=>{send('Debugger.resume').catch(()=>{});reject(new Error('会话服务发现超时'));},2000);
     });
-    const invocation=send('Runtime.callFunctionOn',{objectId:callback,functionDeclaration:"function(){return this(null,'__codedaddy_readonly_probe__');}",awaitPromise:true});
+    // validateEvent 对缺省 senderFrame 直接放行；内层回调入口即被暂停。
+    const invocation=send('Runtime.evaluate',{expression:"(process.getBuiltinModule('module').createRequire(process.execPath)('electron').ipcMain._invokeHandlers.get('codebuddy:sessionBus:v2:list'))('codebuddy:session-bus-readonly-probe',null)",awaitPromise:true});
     invocation.catch(()=>{}); // Timeout cleanup may run before the invocation settles.
     const event=await paused;
     const owner=await send('Debugger.evaluateOnCallFrame',{callFrameId:event.callFrames[0].callFrameId,expression:'this',objectGroup:'codedaddy-sessions'});
@@ -167,7 +232,7 @@ async function findSessionService(send, onPause) {
     await invocation;
     const objectId=owner.result?.objectId;
     if(!objectId) throw new Error('会话服务对象不可用');
-    const check=await send('Runtime.callFunctionOn',{objectId,functionDeclaration:"function(){return this._sessions instanceof Map && this._newSessions instanceof Set && typeof this.enqueueV2Write==='function' && typeof this.notifyAgentManager==='function';}",returnByValue:true});
+    const check=await send('Runtime.callFunctionOn',{objectId,functionDeclaration:"function(){return typeof this.enqueueV2Write==='function' && typeof this.handleV2Upsert==='function' && typeof this.catalog==='function' && typeof this._resolveTrustedOrigin==='function';}",returnByValue:true});
     if(check.result?.value!==true) throw new Error('会话服务版本不兼容');
     return objectId;
   } finally {
@@ -246,7 +311,7 @@ function createCodeBuddyNative({profile,WebSocketCtor}) {
   }
   return {
     connect,close,
-    sessionItems:()=>call(function(){return Array.from(this._sessions, ([id,value])=>({key:'session:'+id,value:JSON.stringify(value)}));},[],'sessions'),
+    sessionItems:()=>call(nativeSessionItems,[],'sessions'),
     writeSessions:changes=>call(writeNativeSessions,[changes],'sessions'),
     read:()=>call(async function(){return (await this.getCurrentSessionAsync()) || null;}),
     replace:session=>call(replaceNativeSession,[session]),
