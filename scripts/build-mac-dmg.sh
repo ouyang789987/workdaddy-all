@@ -44,6 +44,7 @@ esac
 echo "==> profile: ${PROFILE}"
 echo "==> 版本: ${VERSION}"
 echo "==> 产物: ${OUT}"
+mkdir -p "$(dirname "$OUT")"
 
 # Synchronize source into a temporary shell; keep the reusable app untouched.
 SHELL_STAGE="$(mktemp -d)"

@@ -1,0 +1,358 @@
+#!/usr/bin/env bash
+# WorkDaddy 启动器（自包含版）：双击即可确保 WorkBuddy 以调试模式(CDP)运行并注入账号切换组件。
+# 完全自包含：scripts 打包在 WorkDaddy.app/Contents/Resources/scripts 内，无需额外安装命令；
+# node 从 PATH 自动探测（找不到时给提示）。幂等设计：已开调试模式直接注入，否则重启 WorkBuddy。
+set -uo pipefail
+
+PROFILE="workbuddy-cn"
+case "$PROFILE" in
+  workbuddy-ai) APP_NAME="WorkBuddy AI"; APP_BIN="/Applications/WorkBuddy AI.app/Contents/MacOS/Electron"; DEFAULT_UI_PORT=47833; DEFAULT_CDP_PORT=9223; DEFAULT_DATA_DIR="$HOME/Library/Application Support/WorkDaddy/profiles/workbuddy-ai" ;;
+  codebuddy-cn) APP_NAME="CodeBuddy CN"; APP_BIN="/Applications/CodeBuddy CN.app/Contents/MacOS/Electron"; DEFAULT_UI_PORT=47834; DEFAULT_CDP_PORT=9224; DEFAULT_DATA_DIR="$HOME/Library/Application Support/WorkDaddy/profiles/codebuddy-cn" ;;
+  codebuddy-intl) APP_NAME="CodeBuddy"; APP_BIN="/Applications/CodeBuddy.app/Contents/MacOS/Electron"; DEFAULT_UI_PORT=47835; DEFAULT_CDP_PORT=9225; DEFAULT_DATA_DIR="$HOME/Library/Application Support/WorkDaddy/profiles/codebuddy-intl" ;;
+  *) PROFILE="workbuddy-cn"; APP_NAME="WorkBuddy"; APP_BIN="/Applications/WorkBuddy.app/Contents/MacOS/Electron"; DEFAULT_UI_PORT=47832; DEFAULT_CDP_PORT=9222; DEFAULT_DATA_DIR="$HOME/Library/Application Support/WorkDaddy" ;;
+esac
+discover_workdaddy_workbuddy_app() {
+  local preferred="" candidate name
+  local -a matches=()
+  case "$PROFILE" in
+    workbuddy-ai) preferred="/Applications/WorkBuddy AI.app" ;;
+    workbuddy-cn) preferred="/Applications/WorkBuddy.app" ;;
+    *) return 0 ;;
+  esac
+  if [ -x "$preferred/Contents/MacOS/Electron" ]; then matches+=("$preferred"); fi
+  for candidate in /Applications/WorkBuddy*.app; do
+    [ -x "$candidate/Contents/MacOS/Electron" ] || continue
+    [ "$candidate" = "$preferred" ] && continue
+    name="$(basename "$candidate" .app)"
+    case "$PROFILE:$name" in
+      workbuddy-ai:WorkBuddy|workbuddy-ai:WorkBuddy\ CN|workbuddy-ai:CodeBuddy*) continue ;;
+      workbuddy-ai:*) printf '%s' "$name" | grep -qi 'ai' || continue ;;
+      workbuddy-cn:WorkBuddy\ AI*|workbuddy-cn:WorkBuddyAI*|workbuddy-cn:CodeBuddy*) continue ;;
+    esac
+    matches+=("$candidate")
+  done
+  if [ "${#matches[@]}" -eq 1 ]; then
+    APP_BIN="${matches[0]}/Contents/MacOS/Electron"
+    APP_NAME="$(basename "${matches[0]}" .app)"
+    return 0
+  fi
+  APP_BIN=""
+  APP_NAME=""
+  if [ "${#matches[@]}" -gt 1 ]; then
+    APP_DISCOVERY_ERROR="检测到多个 ${PROFILE} 客户端，将通过系统选择窗口确认：$(printf '%s, ' "${matches[@]}" | sed 's/, $//')"
+  else
+    APP_DISCOVERY_ERROR="未找到 ${PROFILE} 客户端（搜索 /Applications/WorkBuddy*.app）"
+  fi
+  return 1
+}
+APP_DISCOVERY_ERROR=""
+discover_workdaddy_workbuddy_app || true
+
+PORT="${WBSWITCH_CDP_PORT:-$DEFAULT_CDP_PORT}"
+UI_PORT="${WBSWITCH_PORT:-$DEFAULT_UI_PORT}"
+LABEL="com.workbuddy.workdaddy.${PROFILE}"
+PLIST="$HOME/Library/LaunchAgents/${LABEL}.plist"
+DATA_DIR="${WBSWITCH_DATA_DIR:-$DEFAULT_DATA_DIR}"
+CDP_PORT_FILE="$DATA_DIR/cdp-port.json"
+
+# 双击启动没有可见终端；把启动过程单独写入本地文件，便于排查 Node/CDP/权限问题。
+mkdir -p "$DATA_DIR" 2>/dev/null || true
+exec >> "$DATA_DIR/launcher.log" 2>&1
+echo "[$(date -u +%FT%TZ)] launcher start pid=$$"
+
+valid_port() { [ "${1:-0}" -ge 1024 ] 2>/dev/null && [ "${1:-0}" -le 65535 ] 2>/dev/null; }
+persist_cdp_port() {
+  local tmp="${CDP_PORT_FILE}.tmp.$$"
+  printf '{"port":%s,"updatedAt":"%s"}\n' "$PORT" "$(date -u +%FT%TZ)" > "$tmp" 2>/dev/null && mv -f "$tmp" "$CDP_PORT_FILE" 2>/dev/null || rm -f "$tmp" 2>/dev/null || true
+}
+cdp_candidates() {
+  local saved=""
+  if [ -f "$CDP_PORT_FILE" ]; then saved="$(sed -n 's/.*"port"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$CDP_PORT_FILE" | head -1)"; fi
+  valid_port "$PORT" && echo "$PORT"
+  valid_port "$saved" && [ "$saved" != "$PORT" ] && echo "$saved"
+  local p
+  for p in $(seq 9222 9232); do [ "$p" != "$PORT" ] && [ "$p" != "$saved" ] && echo "$p"; done
+  echo 9333
+}
+is_workbuddy_cdp() {
+  local p="$1" body
+  body="$(curl -fsS --max-time 1 "http://127.0.0.1:${p}/json/version" 2>/dev/null || true)"
+  case "$PROFILE" in
+    workbuddy-ai)
+      printf '%s' "$body" | grep -qiE 'WorkBuddy[[:space:]]*AI|WorkBuddyAI'
+      ;;
+    workbuddy-cn)
+      printf '%s' "$body" | grep -qi 'WorkBuddy' &&
+        ! printf '%s' "$body" | grep -qiE 'WorkBuddy[[:space:]]*AI|WorkBuddyAI'
+      ;;
+    codebuddy-cn|codebuddy-intl)
+      local native_port=9244
+      [ "$PROFILE" = codebuddy-intl ] && native_port=9245
+      curl -fsS --max-time 1 "http://127.0.0.1:$native_port/json/list" >/dev/null 2>&1 || return 1
+      body="$(curl -fsS --max-time 1 "http://127.0.0.1:${p}/json/list" 2>/dev/null || true)"
+      local expected="$APP_NAME"
+      expected="${expected// /%20}"
+      printf '%s' "$body" | grep -Fqi "/${expected}.app/"
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+port_in_use() {
+  if command -v nc >/dev/null 2>&1; then
+    nc -z -w 1 127.0.0.1 "$1" >/dev/null 2>&1
+  else
+    curl -s --max-time 1 "http://127.0.0.1:$1/" >/dev/null 2>&1
+  fi
+}
+resolve_cdp_port() {
+  local p
+  for p in $(cdp_candidates); do
+    if is_workbuddy_cdp "$p"; then PORT="$p"; persist_cdp_port; echo "[$(date -u +%FT%TZ)] 发现 WorkBuddy CDP 端口: $PORT"; return 0; fi
+  done
+  for p in $(cdp_candidates); do
+    if ! port_in_use "$p"; then PORT="$p"; persist_cdp_port; echo "[$(date -u +%FT%TZ)] 选择空闲 CDP 端口: $PORT"; return 0; fi
+  done
+  echo "[$(date -u +%FT%TZ)] 9222-9232、9333 均被占用，无法启动 WorkBuddy CDP" >&2
+  return 1
+}
+if ! resolve_cdp_port; then
+  osascript -e 'display notification "CDP 端口 9222-9232 均被占用，请关闭占用程序后重试" with title "WorkDaddy" sound name "Glass"' >/dev/null 2>&1 || true
+  exit 1
+fi
+
+# 脚本目录解析：优先 app 内置（自包含），其次 WBSWITCH_DIR，最后向上找项目
+APP_ROOT_INTERNAL="$(cd "$(dirname "$0")/../Resources/scripts" 2>/dev/null && pwd)"
+if [ -f "$APP_ROOT_INTERNAL/daemon.js" ]; then
+  SCRIPTS_DIR="$APP_ROOT_INTERNAL"
+elif [ -n "${WBSWITCH_DIR:-}" ] && [ -f "$WBSWITCH_DIR/scripts/daemon.js" ]; then
+  SCRIPTS_DIR="$WBSWITCH_DIR/scripts"
+else
+  D="$(cd "$(dirname "$0")/.." && pwd)"
+  while [ "$D" != "/" ] && [ ! -f "$D/scripts/daemon.js" ]; do D="$(cd "$D/.." && pwd)"; done
+  if [ -f "$D/scripts/daemon.js" ]; then SCRIPTS_DIR="$D/scripts"; else SCRIPTS_DIR=""; fi
+fi
+if [ -z "$SCRIPTS_DIR" ] || [ ! -f "$SCRIPTS_DIR/daemon.js" ]; then
+  osascript -e 'display notification "未找到内置脚本（daemon.js）" with title "WorkDaddy" sound name "Glass"' >/dev/null 2>&1 || true
+  exit 1
+fi
+
+# node 探测：PATH 优先，其次常见位置（含 nvm/homebrew/managed）
+find_node() {
+  if command -v node >/dev/null 2>&1; then echo "$(command -v node)"; return 0; fi
+  for c in \
+    "$HOME/.workbuddy/binaries/node/versions/"*/bin/node \
+    "$HOME/.nvm/versions/node/"*/bin/node \
+    /opt/homebrew/bin/node /usr/local/bin/node /usr/bin/node; do
+    # glob 展开可能多个，逐个试
+    for f in $c; do [ -x "$f" ] && { echo "$f"; return 0; }; done
+  done
+  return 1
+}
+NODE_BIN="$(find_node)"
+notify() { osascript -e "display notification \"$2\" with title \"$1\" sound name \"Glass\"" >/dev/null 2>&1 || true; }
+
+activate_target_app() {
+  # WorkDaddy 只负责启动/注入；前台归属应回到用户实际使用的 WorkBuddy。
+  osascript -e "tell application \"${APP_NAME}\" to activate" >/dev/null 2>&1 || true
+}
+if [ -z "$NODE_BIN" ]; then
+  osascript -e 'display notification "未找到 Node.js，请先安装 node（brew install node）" with title "WorkDaddy" sound name "Glass"' >/dev/null 2>&1 || true
+  exit 1
+fi
+# VPC/便携版可把 app 路径写到数据目录的 workbuddy-target.json；环境变量优先。
+if [ -f "$SCRIPTS_DIR/workbuddy-target.js" ]; then
+  TARGET_BIN="$($NODE_BIN "$SCRIPTS_DIR/workbuddy-target.js" --resolve --profile="$PROFILE" --data-dir="$DATA_DIR" 2>/tmp/workdaddy-target-$$.err)" || {
+    notify "WorkDaddy" "WorkBuddy 目标配置无效：请检查 workbuddy-target.json"
+    echo "[$(date -u +%FT%TZ)] WorkBuddy 目标配置无效: $(tr '\n' ' ' </tmp/workdaddy-target-$$.err)"
+    rm -f "/tmp/workdaddy-target-$$.err"
+    exit 1
+  }
+  rm -f "/tmp/workdaddy-target-$$.err"
+  if [ -n "$TARGET_BIN" ]; then APP_BIN="$TARGET_BIN"; fi
+fi
+# 只有用户明确选择了企业/便携版客户端时才传递 override。官方 WorkBuddy
+# 路径若无条件传入，会被 profiles.js 视为 customTarget，进而拒绝官方页面的 CDP target。
+TARGET_ENV_XML=""
+if [ -n "${TARGET_BIN:-}" ]; then
+  export WBSWITCH_WORKBUDDY_BIN="$TARGET_BIN"
+  TARGET_ENV_XML="    <key>WBSWITCH_WORKBUDDY_BIN</key><string>${TARGET_BIN}</string>"
+fi
+
+# 内置 daemon 版本号（与 daemon.js 的 DAEMON_VERSION 保持一致，用于检测旧进程）
+APP_VERSION="$(grep -o "DAEMON_VERSION = '[^']*'" "$SCRIPTS_DIR/daemon.js" 2>/dev/null | head -1 | cut -d"'" -f2)"
+APP_BUILD_ID="$(grep -o "DAEMON_BUILD_ID = '[^']*'" "$SCRIPTS_DIR/daemon.js" 2>/dev/null | head -1 | cut -d"'" -f2)"
+echo "[$(date -u +%FT%TZ)] node=$NODE_BIN app_version=$APP_VERSION build_id=${APP_BUILD_ID:-none} scripts=$SCRIPTS_DIR"
+
+# 重建 launchd plist：始终指向当前 app 内置 daemon.js（避免旧 plist 指向旧路径把旧代码复活）
+write_plist() {
+  mkdir -p "$HOME/Library/LaunchAgents"
+  cat > "$PLIST" <<PLISTEOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>${LABEL}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>${NODE_BIN}</string>
+    <string>${SCRIPTS_DIR}/daemon.js</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>StandardOutPath</key><string>${DATA_DIR}/daemon.log</string>
+  <key>StandardErrorPath</key><string>${DATA_DIR}/daemon.log</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>WBSWITCH_DATA_DIR</key><string>${DATA_DIR}</string>
+    <key>WBSWITCH_PORT</key><string>${UI_PORT}</string>
+    <key>WBSWITCH_PROFILE</key><string>${PROFILE}</string>
+${TARGET_ENV_XML}
+  </dict>
+</dict>
+</plist>
+PLISTEOF
+}
+
+# 清理旧品牌(HelloBuddy)残留：旧 launchd 服务（KeepAlive 会拉起旧 daemon 抢占 CDP/端口）+ 旧 daemon 进程。
+# 幂等无害，每次启动都执行；否则旧 HelloBuddy daemon 会用旧代码注入面板（面板显示 HelloBuddy、功能旧）。
+cleanup_legacy() {
+  [ "$PROFILE" = workbuddy-cn ] || return 0
+  local legacy_plist legacy
+  for legacy_plist in "$HOME"/Library/LaunchAgents/*.plist; do
+    [ -f "$legacy_plist" ] || continue
+    if grep -qi "hellobuddy" "$legacy_plist" 2>/dev/null; then
+      legacy="$(basename "$legacy_plist" .plist)"
+      echo "清理旧 HelloBuddy 服务: ${legacy}"
+      launchctl bootout "gui/$(id -u)/${legacy}" 2>/dev/null || true
+      launchctl remove "${legacy}" 2>/dev/null || true
+      rm -f "$legacy_plist" 2>/dev/null || true
+    fi
+  done
+  pkill -f "HelloBuddy.app/Contents/Resources/scripts/daemon.js" 2>/dev/null || true
+  pkill -f "hellobuddy-switch/scripts/daemon.js" 2>/dev/null || true
+}
+
+# 1) 后台守护进程（优先 launchd 常驻；否则后台拉起）
+# 先清旧品牌残留，再检测运行中 daemon（旧 HelloBuddy daemon 可能占着 CDP/47832 注入旧代码）
+cleanup_legacy
+STATUS_UP=0
+RUNNING_VERSION=""
+RUNNING_BUILD_ID=""
+STATUS_BODY="$(curl -s -m 1 "http://127.0.0.1:${UI_PORT}/api/status" 2>/dev/null || true)"
+if [ -n "$STATUS_BODY" ]; then
+  STATUS_UP=1
+  RUNNING_VERSION="$(printf '%s' "$STATUS_BODY" | grep -o '"version":"[^"]*"' | head -1 | cut -d'"' -f4)"
+  RUNNING_BUILD_ID="$(printf '%s' "$STATUS_BODY" | grep -o '"buildId":"[^"]*"' | head -1 | cut -d'"' -f4)"
+fi
+PLIST_STALE=0
+if [ ! -f "$PLIST" ] || ! grep -q '<key>WBSWITCH_PROFILE</key>' "$PLIST" 2>/dev/null; then
+  PLIST_STALE=1
+fi
+if [ -z "${TARGET_BIN:-}" ] && grep -q '<key>WBSWITCH_WORKBUDDY_BIN</key>' "$PLIST" 2>/dev/null; then
+  PLIST_STALE=1
+fi
+if [ "$STATUS_UP" = "1" ] && { [ -z "$RUNNING_VERSION" ] || [ "$RUNNING_VERSION" != "$APP_VERSION" ] || [ "$RUNNING_BUILD_ID" != "$APP_BUILD_ID" ] || [ "$PLIST_STALE" = "1" ]; }; then
+  echo "检测到旧版/未知版本 daemon（version=${RUNNING_VERSION:-无版本字段}, build=${RUNNING_BUILD_ID:-无 build id}），强制重启为 app 内置版本/build"
+  # 1) 停掉 launchd 服务（旧 plist 可能指向旧路径）
+  launchctl bootout "gui/$(id -u)/${LABEL}" 2>/dev/null || true
+  launchctl remove "${LABEL}" 2>/dev/null || true
+  # 2) 杀掉可能残留的 daemon.js 进程（旧 daemon 可能从任意路径启动）
+  pkill -f "workbuddy-switch/scripts/daemon.js" 2>/dev/null || true
+  pkill -f "WorkDaddy.app/Contents/Resources/scripts/daemon.js" 2>/dev/null || true
+  # 3) 兜底：杀掉监听 UI 端口的进程
+  OLD_PIDS="$(lsof -ti tcp:${UI_PORT} 2>/dev/null)"
+  if [ -n "$OLD_PIDS" ]; then kill $OLD_PIDS 2>/dev/null || true; fi
+  sleep 1
+  # 4) 端口仍未释放则强杀
+  OLD_PIDS="$(lsof -ti tcp:${UI_PORT} 2>/dev/null)"
+  if [ -n "$OLD_PIDS" ]; then kill -9 $OLD_PIDS 2>/dev/null || true; fi
+  sleep 1
+  STATUS_UP=0
+  RUNNING_VERSION=""
+  RUNNING_BUILD_ID=""
+fi
+# 无 daemon 运行 → 用内置代码拉起（重建 plist 指向内置，再 bootstrap；失败则 nohup 兜底）
+if [ "$STATUS_UP" = "0" ]; then
+  write_plist
+  launchctl bootout "gui/$(id -u)/${LABEL}" 2>/dev/null || true
+  BOOTSTRAP_OK=0
+  if ! launchctl bootstrap "gui/$(id -u)" "$PLIST" 2>/dev/null; then
+    launchctl kickstart -k "gui/$(id -u)/${LABEL}" 2>/dev/null && BOOTSTRAP_OK=1 || true
+  else
+    BOOTSTRAP_OK=1
+  fi
+  # launchctl bootstrap 是异步的；必须等待 daemon 真正监听，不能 1 秒后马上再起一个 nohup。
+  DAEMON_READY=0
+  for i in $(seq 1 20); do
+    if curl -s -m 1 "http://127.0.0.1:${UI_PORT}/api/status" >/dev/null 2>&1; then DAEMON_READY=1; break; fi
+    sleep 1
+  done
+  if [ "$DAEMON_READY" = "0" ] && [ "$BOOTSTRAP_OK" = "0" ] && ! launchctl print "gui/$(id -u)/${LABEL}" >/dev/null 2>&1; then
+    echo "[$(date -u +%FT%TZ)] launchd bootstrap 失败，使用 nohup 兜底"
+    mkdir -p "$DATA_DIR/accounts"
+    nohup "$NODE_BIN" "$SCRIPTS_DIR/daemon.js" >> "$DATA_DIR/daemon.log" 2>&1 &
+    disown 2>/dev/null || true
+    for i in $(seq 1 10); do
+      curl -s -m 1 "http://127.0.0.1:${UI_PORT}/api/status" >/dev/null 2>&1 && break
+      sleep 1
+    done
+  elif [ "$DAEMON_READY" = "0" ]; then
+    echo "[$(date -u +%FT%TZ)] launchd 服务已注册但 daemon 尚未就绪，跳过第二实例"
+  fi
+fi
+
+# 2) 已在调试模式 → 幂等：注入组件即完成
+if curl -s -m 2 "http://127.0.0.1:${PORT}/json/version" | grep -qiE 'Chrome|Electron|Chromium'; then
+  INJECT_RESULT="$(curl -s --max-time 8 -X POST "http://127.0.0.1:${UI_PORT}/api/inject" 2>&1 || true)"
+  echo "[$(date -u +%FT%TZ)] manual inject result: ${INJECT_RESULT:0:500}"
+  activate_target_app
+  exit 0
+fi
+
+# 3) 未开 CDP → 退出并按调试模式重启
+if [ -n "$APP_NAME" ]; then osascript -e "quit app \"${APP_NAME}\"" >/dev/null 2>&1 || true; fi
+sleep 3
+if [ -n "$APP_BIN" ]; then pkill -f "$APP_BIN" 2>/dev/null || true; fi
+sleep 2
+if [ -n "$APP_BIN" ] && pgrep -f "$APP_BIN" >/dev/null 2>&1; then
+  pkill -9 -f "$APP_BIN" 2>/dev/null || true
+  sleep 2
+fi
+
+if [ ! -x "$APP_BIN" ]; then
+  echo "[$(date -u +%FT%TZ)] ${APP_DISCOVERY_ERROR:-未找到 WorkBuddy 应用}: APP_NAME=${APP_NAME} APP_BIN=${APP_BIN}"
+  notify "WorkDaddy" "未找到 WorkBuddy 应用，启动失败"
+  exit 1
+fi
+TARGET_APP_BUNDLE="${APP_BIN%/Contents/MacOS/*}"
+if [ "$TARGET_APP_BUNDLE" = "$APP_BIN" ] || [ ! -d "$TARGET_APP_BUNDLE" ]; then
+  notify "WorkDaddy" "WorkBuddy 应用路径无效，启动失败"
+  exit 1
+fi
+OPEN_ARGS=(--args "--remote-debugging-port=$PORT")
+case "$PROFILE" in
+  codebuddy-cn) OPEN_ARGS+=(--inspect=127.0.0.1:9244) ;;
+  codebuddy-intl) OPEN_ARGS+=(--inspect=127.0.0.1:9245) ;;
+esac
+if ! /usr/bin/open -a "$TARGET_APP_BUNDLE" "${OPEN_ARGS[@]}"; then
+  notify "WorkDaddy" "无法启动 WorkBuddy，请重试"
+  exit 1
+fi
+
+OK=0
+for i in $(seq 1 60); do
+  sleep 1
+  if curl -s -m 2 "http://127.0.0.1:${PORT}/json/version" | grep -qiE 'Chrome|Electron|Chromium'; then OK=1; break; fi
+done
+
+if [ "$OK" = "1" ]; then
+  sleep 2
+  INJECT_RESULT="$(curl -s --max-time 8 -X POST "http://127.0.0.1:${UI_PORT}/api/inject" 2>&1 || true)"
+  echo "[$(date -u +%FT%TZ)] manual inject result: ${INJECT_RESULT:0:500}"
+  activate_target_app
+else
+  echo "[$(date -u +%FT%TZ)] 等待 60 秒未检测到调试端口，请稍后重试"
+fi
+exit 0

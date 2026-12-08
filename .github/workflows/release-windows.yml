@@ -14,16 +14,10 @@ concurrency:
   cancel-in-progress: false
 
 # macOS 侧约定：
-# - build-mac-dmg.sh 依赖仓库根目录的 WorkDaddy.app 壳（launcher/Info.plist/scripts 基座），
-#   该壳不入 git，通过固定 Release 资产分发。
-# - 仓库变量 WORKDADDY_SHELL_RELEASE_TAG 指定壳所在的 Release tag（默认 v1.0.3），
-#   资产名固定为 WorkDaddy-app-shell.zip。
-# - 上传/更新壳（在本机执行一次）：
-#     cd "$(mktemp -d)" && cp -R /Applications/WorkDaddy.app .
-#     ditto -c -k --sequesterRsrc --keepParent WorkDaddy.app WorkDaddy-app-shell.zip
-#     gh release upload <tag> WorkDaddy-app-shell.zip --clobber
-env:
-  WORKDADDY_SHELL_ASSET: WorkDaddy-app-shell.zip
+# - WorkDaddy.app 壳由 scripts/build-mac-app.sh 从仓库源码现场组装
+#   （骨架在 scripts/macos-shell/），无需预置任何 Release 资产。
+# - 随后 scripts/build-mac-dmg.sh 无 GUI 模式（WORKDADDY_SKIP_FINDER=1）
+#   做 profile 化与 DMG 打包，使用仓库预置 dmg-layout .DS_Store。
 
 jobs:
   build:
@@ -245,22 +239,12 @@ jobs:
           echo "version=${version}" >> "$GITHUB_OUTPUT"
           echo "Release version: ${version}"
 
-      - name: Download app shell from release asset
+      - name: Assemble app shell
         shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          SHELL_TAG: ${{ vars.WORKDADDY_SHELL_RELEASE_TAG || 'v1.0.3' }}
         run: |
-          # 壳不入 git：从指定 Release 下载 WorkDaddy-app-shell.zip 并解压到仓库根
-          url="https://github.com/${{ github.repository }}/releases/download/${SHELL_TAG}/${WORKDADDY_SHELL_ASSET}"
-          echo "==> 下载壳: ${url}"
-          curl -fsSL --retry 3 -H "Authorization: Bearer ${GH_TOKEN}" \
-            -H "Accept: application/octet-stream" \
-            -o "${RUNNER_TEMP}/shell.zip" "$url"
-          unzip -q "${RUNNER_TEMP}/shell.zip" -d "$GITHUB_WORKSPACE"
-          test -d WorkDaddy.app || { echo '壳解压后缺少 WorkDaddy.app' >&2; exit 1; }
-          test -f WorkDaddy.app/Contents/Info.plist || { echo '壳缺少 Contents/Info.plist' >&2; exit 1; }
-          chmod 755 WorkDaddy.app/Contents/MacOS/launcher
+          # 从仓库源码现场组装 WorkDaddy.app 壳（骨架 scripts/macos-shell/）
+          bash scripts/build-mac-app.sh
+          test -x WorkDaddy.app/Contents/MacOS/launcher
           echo "==> 壳就绪: $(du -sh WorkDaddy.app | cut -f1)"
 
       - name: Build DMGs (all profiles)
