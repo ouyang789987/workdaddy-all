@@ -280,6 +280,13 @@ function createCodeBuddyNative({profile,WebSocketCtor}) {
       ws.onmessage=event=>{
         let msg; try{msg=JSON.parse(event.data);}catch(_){return;}
         if(msg.method==='Debugger.paused' && pauseListener) pauseListener(msg.params);
+        // 主进程退出时 Node inspector 会等前端断开（WaitForFrontendEvent），导致
+        // app.quit() 永久挂起、只能强制退出。before-quit 钩子会输出标记，收到后
+        // 立即断开本连接，官方退出流程即可继续。
+        if(msg.method==='Runtime.consoleAPICalled'){
+          const args=msg.params&&msg.params.args;
+          if(Array.isArray(args) && args.some(a=>a && a.value==='[codedaddy-quit-marker]')){close();return;}
+        }
         const p=pending.get(msg.id);if(!p)return;
         pending.delete(msg.id);clearTimeout(p.timer);
         msg.error?p.reject(new Error('CodeBuddy 调试请求失败')):p.resolve(msg.result);
@@ -293,6 +300,10 @@ function createCodeBuddyNative({profile,WebSocketCtor}) {
       };
       const expectedExe=process.platform==='darwin'?path.join(profile.appPath,'Contents/MacOS/Electron'):profile.appPath;
       if(!found || !(process.platform==='win32' ? isCodeBuddyBinary(found.exe,profile.id) : normalize(found.exe)===normalize(expectedExe)) || normalize(found.userData)!==normalize(profile.userDataRoot)) throw new Error('主进程不属于当前 CodeBuddy 安装或用户目录');
+      // 订阅主进程控制台事件（退出标记经此推送），并安装 before-quit 钩子。
+      await send('Runtime.enable');
+      const hook=await send('Runtime.evaluate',{expression:"(()=>{try{const {app}=process.getBuiltinModule('module').createRequire(process.execPath)('electron');if(!app.__codedaddyQuitHook){app.__codedaddyQuitHook=true;app.on('before-quit',()=>{try{console.log('[codedaddy-quit-marker]')}catch(_){}});}return true;}catch(_){return false;}})()",returnByValue:true});
+      if(hook.result?.value!==true) throw new Error('退出钩子安装失败');
       service=await findAuthService(send);
     })().catch(error=>{close();throw new Error('无法连接 CodeBuddy 认证服务：'+error.message);}).finally(()=>{connecting=null;});
     return connecting;
