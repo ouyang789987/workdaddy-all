@@ -58,7 +58,10 @@ func TestExactInspectionStillRejectsWrongPath(t *testing.T) {
 
 func TestProtectedMatchingProcessStillFailsClosed(t *testing.T) {
 	active, code, err := inspectExactProcess(4, `C:\Windows\System32\System`, "test")
-	if active || code != exitAccessDenied || err == nil {
+	// Elevated sessions can read PID 4's identity, so the exact failure code
+	// varies by privilege (access denied vs identity mismatch). The invariant
+	// is fail-closed: never treat the protected process as a matching Node.
+	if active || err == nil || (code != exitAccessDenied && code != exitIdentityMismatch) {
 		t.Fatalf("protected matching name accepted: active=%v code=%d err=%v", active, code, err)
 	}
 }

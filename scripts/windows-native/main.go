@@ -838,6 +838,24 @@ func inspectExactProcess(pid int, expectedPath string, label string) (bool, int,
 		if waitResult == waitObject0 {
 			return false, 0, nil
 		}
+		// The process is alive but its image path is unreadable. Elevated
+		// sessions (CI runners, admin launchers) can open PID 4 with
+		// SYNCHRONIZE and land here for the protected System process. Mirror
+		// the access-denied branch: verify via snapshot name so an unrelated
+		// protected process is ignored while a matching Node name stays
+		// fail-closed.
+		records, snapshotErr := enumerateProcesses()
+		if snapshotErr != nil {
+			return false, exitFailure, fmt.Errorf("PID %d process snapshot failed: %w", pid, snapshotErr)
+		}
+		for _, record := range records {
+			if record.PID == uint32(pid) {
+				if processNameDiffers(record.Name, expectedPath) {
+					return false, 0, nil
+				}
+				break
+			}
+		}
 		return false, exitIdentityMismatch, fmt.Errorf("PID %d %s executable path is unavailable", pid, label)
 	}
 	if !samePath(actual, expectedPath) {
