@@ -64,7 +64,10 @@ async function findNativeService(send, channel, predicate) {
   if (root.exceptionDetails || root.result?.type !== 'function') throw new Error('当前 CodeBuddy 版本未找到原生认证入口');
   const seen = new Set();
   async function visit(objectId, depth) {
-    if (!objectId || depth > 4 || seen.has(objectId) || seen.size > 24) return null;
+    // 成员上限防堆扫描（Module 级作用域上千成员），但 CodeBuddy 1.122 起
+    // 认证 handler 的闭包作用域含 26+ 个成员，原 24/24 上限会把目标服务
+    // 连同作用域一起跳过。放宽到 64/48，仍远小于 Module 作用域规模。
+    if (!objectId || depth > 4 || seen.has(objectId) || seen.size > 48) return null;
     seen.add(objectId);
     const props = await send('Runtime.getProperties', {objectId,ownProperties:true});
     const scopes = props.internalProperties?.find(p=>p.name==='[[Scopes]]');
@@ -73,7 +76,7 @@ async function findNativeService(send, channel, predicate) {
     for (const scope of list.result.filter(p=>/^\d+$/.test(p.name) && /Closure/.test(p.value?.description || ''))) {
       const members = await send('Runtime.getProperties',{objectId:scope.value.objectId,ownProperties:true});
       // Do not scan the whole main-process module, global object or heap.
-      if (members.result.length > 24) continue;
+      if (members.result.length > 64) continue;
       for (const member of members.result.filter(p=>p.value?.type==='object' && p.value.objectId)) {
         const check = await send('Runtime.callFunctionOn',{objectId:member.value.objectId,
           functionDeclaration:predicate.toString(),returnByValue:true});
