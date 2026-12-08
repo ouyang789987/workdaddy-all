@@ -275,14 +275,20 @@ jobs:
           for f in $expected; do
             mount_dir="$(mktemp -d)"
             hdiutil attach -nobrowse -readonly -mountpoint "$mount_dir" "$dir/$f" >/dev/null
-            perms="$(stat -f '%Lp' "$mount_dir/WorkDaddy.app/Contents/MacOS/launcher" 2>/dev/null || echo none)"
+            app="$(find "$mount_dir" -maxdepth 1 -name '*.app' -type d | head -1)"
+            if [ -z "$app" ]; then
+              echo "dmg 内未找到 .app: $f" >&2
+              hdiutil detach "$mount_dir" >/dev/null; rmdir "$mount_dir"
+              exit 1
+            fi
+            perms="$(stat -f '%Lp' "$app/Contents/MacOS/launcher" 2>/dev/null || echo none)"
             hdiutil detach "$mount_dir" >/dev/null
             rmdir "$mount_dir"
             if [ "$perms" != "755" ]; then
               echo "launcher 权限异常（应为 755，实际 ${perms}）: $f" >&2
               exit 1
             fi
-            echo "OK（launcher 755）: $f"
+            echo "OK（$(basename "$app") launcher 755）: $f"
           done
 
       - name: Generate SHA256SUMS.txt
