@@ -13,6 +13,18 @@ concurrency:
   group: windows-release-${{ github.ref }}
   cancel-in-progress: false
 
+# macOS 侧约定：
+# - build-mac-dmg.sh 依赖仓库根目录的 WorkDaddy.app 壳（launcher/Info.plist/scripts 基座），
+#   该壳不入 git，通过固定 Release 资产分发。
+# - 仓库变量 WORKDADDY_SHELL_RELEASE_TAG 指定壳所在的 Release tag（默认 v1.0.3），
+#   资产名固定为 WorkDaddy-app-shell.zip。
+# - 上传/更新壳（在本机执行一次）：
+#     cd "$(mktemp -d)" && cp -R /Applications/WorkDaddy.app .
+#     ditto -c -k --sequesterRsrc --keepParent WorkDaddy.app WorkDaddy-app-shell.zip
+#     gh release upload <tag> WorkDaddy-app-shell.zip --clobber
+env:
+  WORKDADDY_SHELL_ASSET: WorkDaddy-app-shell.zip
+
 jobs:
   build:
     name: Build Setup.exe and Portable ZIP
@@ -181,3 +193,137 @@ jobs:
             release/windows/*-Setup-*.exe
             release/windows/*-Portable-*.zip
             release/windows/SHA256SUMS.txt
+
+  build-macos:
+    name: Build macOS DMG
+    runs-on: macos-latest
+    timeout-minutes: 60
+
+    concurrency:
+      group: macos-release-${{ github.ref }}
+      cancel-in-progress: false
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Run tests
+        shell: bash
+        run: |
+          # 与 Windows 侧同一语法门禁；测试文件不入库（.gitignore 排除 scripts/test/）
+          node --check scripts/daemon.js
+          node --check scripts/inject.js
+          if [ -d scripts/test ] && compgen -G 'scripts/test/*.test.js' >/dev/null; then
+            node --test scripts/test/*.test.js
+          else
+            echo '未找到 scripts/test（测试文件不入库），跳过单元测试'
+          fi
+
+      - name: Resolve release version
+        id: version
+        shell: bash
+        run: |
+          version="$(grep -o "DAEMON_VERSION = '[^']*'" scripts/daemon.js | head -1 | cut -d"'" -f2)"
+          if [ -z "$version" ]; then
+            echo 'daemon.js 中找不到 DAEMON_VERSION' >&2
+            exit 1
+          fi
+          if [ "${{ github.ref_type }}" = 'tag' ]; then
+            expected="v${version}"
+            if [ "${{ github.ref_name }}" != "$expected" ]; then
+              echo "Tag ${{ github.ref_name }} 与 daemon.js 版本 ${version} 不一致（应为 ${expected}）" >&2
+              exit 1
+            fi
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "Release version: ${version}"
+
+      - name: Download app shell from release asset
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHELL_TAG: ${{ vars.WORKDADDY_SHELL_RELEASE_TAG || 'v1.0.3' }}
+        run: |
+          # 壳不入 git：从指定 Release 下载 WorkDaddy-app-shell.zip 并解压到仓库根
+          url="https://github.com/${{ github.repository }}/releases/download/${SHELL_TAG}/${WORKDADDY_SHELL_ASSET}"
+          echo "==> 下载壳: ${url}"
+          curl -fsSL --retry 3 -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/octet-stream" \
+            -o "${RUNNER_TEMP}/shell.zip" "$url"
+          unzip -q "${RUNNER_TEMP}/shell.zip" -d "$GITHUB_WORKSPACE"
+          test -d WorkDaddy.app || { echo '壳解压后缺少 WorkDaddy.app' >&2; exit 1; }
+          test -f WorkDaddy.app/Contents/Info.plist || { echo '壳缺少 Contents/Info.plist' >&2; exit 1; }
+          chmod 755 WorkDaddy.app/Contents/MacOS/launcher
+          echo "==> 壳就绪: $(du -sh WorkDaddy.app | cut -f1)"
+
+      - name: Build DMGs (all profiles)
+        shell: bash
+        env:
+          WORKDADDY_BUILD_VERSION: ${{ steps.version.outputs.version }}
+          WORKDADDY_SKIP_FINDER: '1'
+        run: |
+          # 无 GUI 会话：跳过 Finder 布局，使用仓库内预置 .DS_Store（scripts/assets/dmg-layout/）
+          bash scripts/build-mac-dmg.sh
+          ls -lh release/macos/
+
+      - name: Verify DMG outputs
+        shell: bash
+        run: |
+          version="${{ steps.version.outputs.version }}"
+          dir="release/macos"
+          expected="WorkDaddy-${version}.dmg WorkDaddy-AI-${version}.dmg CodeDaddy-CN-${version}.dmg CodeDaddy-${version}.dmg"
+          missing=0
+          for f in $expected; do
+            if [ ! -f "$dir/$f" ]; then
+              echo "缺少产物: $dir/$f" >&2
+              missing=1
+            fi
+          done
+          [ "$missing" -eq 0 ] || exit 1
+          # 每个产物必须以 launcher 可执行态打进包内（1.0.4 打不开 dmg 的教训）
+          for f in $expected; do
+            mount_dir="$(mktemp -d)"
+            hdiutil attach -nobrowse -readonly -mountpoint "$mount_dir" "$dir/$f" >/dev/null
+            perms="$(stat -f '%Lp' "$mount_dir/WorkDaddy.app/Contents/MacOS/launcher" 2>/dev/null || echo none)"
+            hdiutil detach "$mount_dir" >/dev/null
+            rmdir "$mount_dir"
+            if [ "$perms" != "755" ]; then
+              echo "launcher 权限异常（应为 755，实际 ${perms}）: $f" >&2
+              exit 1
+            fi
+            echo "OK（launcher 755）: $f"
+          done
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          cd release/macos
+          shasum -a 256 *.dmg > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: WorkDaddy-macOS-${{ steps.version.outputs.version }}
+          if-no-files-found: error
+          retention-days: 14
+          path: |
+            release/macos/*.dmg
+            release/macos/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        if: github.ref_type == 'tag'
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: false
+          fail_on_unmatched_files: true
+          files: |
+            release/macos/*.dmg
+            release/macos/SHA256SUMS.txt
