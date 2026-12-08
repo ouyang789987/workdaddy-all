@@ -240,7 +240,9 @@ discover_workdaddy_workbuddy_app || true
     insert_at = case_index + len('esac')
     source = source[:insert_at] + '\n' + function + source[insert_at:]
 # Historical HelloBuddy processes belong to the WorkDaddy profile only.
-source = source.replace('cleanup_legacy() {', 'cleanup_legacy() {\n  [ "$PROFILE" = workbuddy-cn ] || return 0')
+# 历史清理逻辑的 profile 守卫需幂等：骨架已带守卫时不得重复插入。
+if '[ "$PROFILE" = workbuddy-cn ] || return 0' not in source:
+    source = source.replace('cleanup_legacy() {', 'cleanup_legacy() {\n  [ "$PROFILE" = workbuddy-cn ] || return 0')
 source = source.replace('workbuddy-target.js" --profile="$PROFILE"', 'workbuddy-target.js" --resolve --profile="$PROFILE"')
 # 官方安装不应把自身路径作为 custom target 传给 daemon。仅在用户配置了
 # workbuddy-target.json 时设置 override，并让 launchd plist 保持相同边界。
@@ -294,7 +296,9 @@ APPLESCRIPT
   rm -f "$TARGET_ERR"
 fi
 '''
-source = source.replace('\n# 清理旧版常驻服务和旧 profile 自启项', chooser + '\n# 清理旧版常驻服务和旧 profile 自启项', 1)
+# 原生应用选择器块需幂等：骨架成品已带该块时不得重复插入。
+if 'choose application with prompt' not in source:
+    source = source.replace('\n# 清理旧版常驻服务和旧 profile 自启项', chooser + '\n# 清理旧版常驻服务和旧 profile 自启项', 1)
 source = source.replace('for i in $(seq 1 15); do', 'for i in $(seq 1 60); do')
 source = source.replace('等待 15 秒未检测到调试端口', '等待 60 秒未检测到调试端口')
 source = source.replace('osascript -e "quit app \\\"${APP_NAME}\\\"" >/dev/null 2>&1 || true\nsleep 3\npkill -f "$APP_BIN" 2>/dev/null || true',
@@ -394,7 +398,9 @@ if ! /usr/bin/open -a "$TARGET_APP_BUNDLE" "${OPEN_ARGS[@]}"; then
   notify "WorkDaddy" "无法启动 WorkBuddy，请重试"
   exit 1
 fi'''
-if old not in s and new not in s:
+# 壳骨架可能已是打补丁后的成品（品牌文本已替换），锚点检查改用品牌无关标记，
+# 保证幂等：原始壳走 replace，成品壳直接通过。
+if old not in s and 'TARGET_APP_BUNDLE="${APP_BIN%/Contents/MacOS/*}"' not in s:
     raise SystemExit('macOS launcher 缺少应用启动锚点')
 p.write_text(s.replace(old, new))
 PY
