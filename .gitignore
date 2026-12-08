@@ -28,3 +28,6 @@ scripts/test/
 # GitHub Actions 工作流需要纳入版本控制
 !.github/
 !.github/**
+
+# macOS 壳组装产物（CI 现场生成，本地调试用）
+WorkDaddy.app/
